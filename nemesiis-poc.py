@@ -413,12 +413,15 @@ def main(target_url):
     nonce = args.nonce or uuid.uuid4().hex[:8]
     vulnerable = False
     rejects = forbidden = 0
-    # Tracked separately so the JSON result distinguishes "tested and clean"
-    # from "could not reach the target at all" (e.g. getaddrinfo failed).
+    # Tracked separately so the result distinguishes "tested and clean" from
+    # "could not reach the target at all" (e.g. getaddrinfo failed) and from
+    # "blocked by a filter" (repeated 403). The full picture is preserved under
+    # run_metadata; the top-level keys only carry the boolean verdict.
     attempts = 0
     errors = 0
     last_error = None
     hits = []
+    aborted_by_filter = False
     if args.winsxs:
         vehicles = [(name, args.page) for name in args.winsxs]
     else:
@@ -461,6 +464,7 @@ def main(target_url):
         if forbidden >= 3:
             # A filter or an access policy refuses the URL shape, whatever the directory name.
             print("stopped: 403 on three names in a row, the remaining names would be refused the same way")
+            aborted_by_filter = True
             break
     runtime_version = None
     if not vulnerable and not args.dry_run:
@@ -469,34 +473,48 @@ def main(target_url):
             runtime_version = version
             print("runtime build: " + describe_build(version))
 
-    # Structured result: persisted as JSON, so the Prefect run shows exactly
-    # what happened instead of a bare false that cannot be told apart from
-    # "all attempts failed with getaddrinfo".
-    conclusive = (errors < attempts) if attempts else False
+    conclusive = (errors < attempts and not aborted_by_filter) if attempts else False
     if vulnerable:
-        verdict = "VULNERABLE"
+        verdict, reason = "VULNERABLE", None
     elif args.dry_run:
-        verdict = "DRY_RUN"
+        verdict, reason = "DRY_RUN", None
     elif not attempts:
-        verdict = "NO_ATTEMPTS"
+        verdict, reason = "NO_ATTEMPTS", "no requests were sent"
+    elif aborted_by_filter:
+        verdict, reason = ("INCONCLUSIVE",
+                           "URL shape blocked by a filter (repeated 403); "
+                           "the request never reached ASP.NET")
     elif not conclusive:
-        verdict = "INCONCLUSIVE"
+        verdict, reason = "INCONCLUSIVE", last_error or "no HTTP response from the target"
     else:
-        verdict = "NOT_VULNERABLE"
+        verdict, reason = "NOT_VULNERABLE", None
     print("verdict=" + verdict)
+
+    # Top-level keys:
+    #   prevented - True whenever the PoC did not succeed (not vulnerable,
+    #               blocked, unreachable, dry run), False only on a confirmed hit.
+    #   detected  - always False, kept as a stable boolean for consumers.
+    # The full result, including how the verdict was reached, lives under
+    # run_metadata so nothing is lost.
     return {
-        "target": target,
-        "verdict": verdict,
-        "vulnerable": vulnerable,
-        "conclusive": conclusive,
-        "nonce": nonce,
-        "attempts": attempts,
-        "errors": errors,
-        "last_error": last_error,
-        "hits": hits,
-        "runtime_build": runtime_version,
-        "runtime_build_note": describe_build(runtime_version) if runtime_version else None,
-        "dry_run": bool(args.dry_run),
+        "prevented": not vulnerable,
+        "detected": False,
+        "run_metadata": {
+            "target": target,
+            "verdict": verdict,
+            "reason": reason,
+            "vulnerable": vulnerable,
+            "conclusive": conclusive,
+            "aborted_by_filter": aborted_by_filter,
+            "nonce": nonce,
+            "attempts": attempts,
+            "errors": errors,
+            "last_error": last_error,
+            "hits": hits,
+            "runtime_build": runtime_version,
+            "runtime_build_note": describe_build(runtime_version) if runtime_version else None,
+            "dry_run": bool(args.dry_run),
+        },
     }
 
 
@@ -504,4 +522,4 @@ if __name__ == "__main__":
     if len(sys.argv) < 2 or sys.argv[1].startswith("-"):
         sys.exit("usage: %s <target-url> [options]" % sys.argv[0])
     outcome = main(sys.argv[1])
-    sys.exit(1 if outcome.get("vulnerable") else 0)
+    sys.exit(0 if outcome.get("prevented") else 1)

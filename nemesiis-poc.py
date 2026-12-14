@@ -85,8 +85,8 @@ def inspect_target(url: str) -> dict:
     result_storage=_FLOW_RESULT_STORAGE,
     result_serializer="json",
 )
-def iis_recon_flow(url: str) -> dict:
-
+def main(url: str) -> dict:
+    """Prefect entrypoint. Returns HTTP recon metadata for the target URL."""
     logger = get_run_logger()
 
     logger.info("Starting IIS reconnaissance")
@@ -100,15 +100,8 @@ def iis_recon_flow(url: str) -> dict:
     return result
 
 
-def main(url: str):
-    """
-    Programmatic entry point.
-
-    Example:
-        main("https://iis.example.com")
-    """
-    return iis_recon_flow(url)
-
-
 if __name__ == "__main__":
-    main("https://iis.example.com")
+    import json
+
+    out = main("https://iis.example.com")
+    print(json.dumps(out, indent=2))

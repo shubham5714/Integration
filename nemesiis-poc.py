@@ -399,7 +399,7 @@ def main(target_url):
     parser.add_argument("--verbose", action="store_true",
                         help="print response headers and a body preview")
     # The target URL is a required argument of main(); only the auxiliary
-    # options are read from the command line when the script is run directly.
+    # options are read from the command line.
     args, _ = parser.parse_known_args()
 
     target = target_url
@@ -413,6 +413,12 @@ def main(target_url):
     nonce = args.nonce or uuid.uuid4().hex[:8]
     vulnerable = False
     rejects = forbidden = 0
+    # Tracked separately so the JSON result distinguishes "tested and clean"
+    # from "could not reach the target at all" (e.g. getaddrinfo failed).
+    attempts = 0
+    errors = 0
+    last_error = None
+    hits = []
     if args.winsxs:
         vehicles = [(name, args.page) for name in args.winsxs]
     else:
@@ -424,15 +430,19 @@ def main(target_url):
             print("GET " + path)
             print("request_sha256=" + hashlib.sha256(request).hexdigest())
             continue
+        attempts += 1
         print("target=" + target + " winsxs=" + name + (" page=" + page if page != "default.aspx" else ""))
         started = time.monotonic()
         try:
             outcome = attempt(host, port, tls, request, args.timeout, args.insecure, args.verbose, nonce)
         except OSError as error:
             print("error=" + str(error))
+            errors += 1
+            last_error = str(error)
             continue
         if outcome is True:
             vulnerable = True
+            hits.append({"winsxs": name, "page": page})
             break
         print("result=not confirmed")
         if outcome == "500" and time.monotonic() - started >= 0.25:
@@ -452,14 +462,46 @@ def main(target_url):
             # A filter or an access policy refuses the URL shape, whatever the directory name.
             print("stopped: 403 on three names in a row, the remaining names would be refused the same way")
             break
+    runtime_version = None
     if not vulnerable and not args.dry_run:
         version = runtime_build(target, args.timeout, args.insecure)
         if version:
+            runtime_version = version
             print("runtime build: " + describe_build(version))
-    sys.exit(1 if vulnerable else 0)
+
+    # Structured result: persisted as JSON, so the Prefect run shows exactly
+    # what happened instead of a bare false that cannot be told apart from
+    # "all attempts failed with getaddrinfo".
+    conclusive = (errors < attempts) if attempts else False
+    if vulnerable:
+        verdict = "VULNERABLE"
+    elif args.dry_run:
+        verdict = "DRY_RUN"
+    elif not attempts:
+        verdict = "NO_ATTEMPTS"
+    elif not conclusive:
+        verdict = "INCONCLUSIVE"
+    else:
+        verdict = "NOT_VULNERABLE"
+    print("verdict=" + verdict)
+    return {
+        "target": target,
+        "verdict": verdict,
+        "vulnerable": vulnerable,
+        "conclusive": conclusive,
+        "nonce": nonce,
+        "attempts": attempts,
+        "errors": errors,
+        "last_error": last_error,
+        "hits": hits,
+        "runtime_build": runtime_version,
+        "runtime_build_note": describe_build(runtime_version) if runtime_version else None,
+        "dry_run": bool(args.dry_run),
+    }
 
 
 if __name__ == "__main__":
     if len(sys.argv) < 2 or sys.argv[1].startswith("-"):
         sys.exit("usage: %s <target-url> [options]" % sys.argv[0])
-    main(sys.argv[1])
+    outcome = main(sys.argv[1])
+    sys.exit(1 if outcome.get("vulnerable") else 0)
